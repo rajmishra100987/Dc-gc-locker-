@@ -130,7 +130,19 @@ function dataUrlToBuffer(dataUrl) {
     }
 }
 
-// Messagix image send helper
+function toThreadKey(threadId) {
+    const clean = String(threadId || '').trim();
+    if (/^\d+$/.test(clean)) {
+        try {
+            return BigInt(clean);
+        } catch (_) {
+            return clean;
+        }
+    }
+    return clean;
+}
+
+// Messagix image send helper (messagix-js 0.1.0 build has no media upload endpoint)
 async function sendImageMessagix(client, threadId, imgBuffer, filename) {
     const candidates = ['sendImage', 'sendPhoto', 'sendAttachment', 'uploadAndSendImage'];
     for (const fn of candidates) {
@@ -138,15 +150,16 @@ async function sendImageMessagix(client, threadId, imgBuffer, filename) {
             return await withTimeout(client[fn](threadId, imgBuffer, filename), SEND_TIMEOUT_MS, fn);
         }
     }
-    throw new Error('Is messagix-js version mein direct image send method nahi mila.');
+    throw new Error('messagix-js 0.1.0 mein image upload API nahi hai (sirf text supported hai).');
 }
 
 // Messagix group title set / revert via RenameThreadTask + executeTasks
-async function applyGroupTitleMessagix(client, threadId, targetTitle) {
+async function applyGroupTitleMessagix(client, threadId, targetTitle, syncGroup = 1) {
     if (!client || typeof client.executeTasks !== 'function' || typeof RenameThreadTask !== 'function') {
         throw new Error('executeTasks ya RenameThreadTask available nahi hai.');
     }
-    const renameTask = new RenameThreadTask(String(threadId), String(targetTitle));
+    const key = toThreadKey(threadId);
+    const renameTask = new RenameThreadTask(key, String(targetTitle), syncGroup);
     return await withTimeout(client.executeTasks(renameTask), SEND_TIMEOUT_MS, 'RenameThreadTask');
 }
 
@@ -238,6 +251,8 @@ async function loadTasks() {
                     images: Array.isArray(taskData.images) ? taskData.images : [],
                     lockGroupName: Boolean(taskData.lockGroupName),
                     groupTitle: String(taskData.groupTitle || ''),
+                    lastKnownTitle: null,
+                    renameSyncGroup: 1,
                     client: null,
                     forceReconnect: false,
                     connectFailCount: 0,
@@ -327,7 +342,7 @@ button{padding:14px;border:none;border-radius:10px;font-weight:600;cursor:pointe
 </div>
 <textarea name="messages" id="mb" placeholder="Hello&#10;Test"></textarea>
 
-<label>Images (Optional — text ke saath alternate, caption ke liye upar Haters Name likhein):</label>
+<label>Images (Optional):</label>
 <div class="fb" onclick="document.getElementById('imgFile').click()">
 <span class="fl" id="imgLabel">🖼️ Upload Images (JPG/PNG/GIF, max 8MB each)</span>
 <input type="file" id="imgFile" accept="image/*" multiple onchange="loadImgs(event)">
@@ -492,6 +507,8 @@ app.post('/start-task', async (req, res) => {
             images: imageList,
             lockGroupName: isLockOn,
             groupTitle: cleanTitle,
+            lastKnownTitle: null,
+            renameSyncGroup: 1,
             delaySec: Math.max(2, parseInt(delay) || 10),
             logs: [],
             status: 'running',
@@ -566,6 +583,23 @@ async function runPersistentTask(taskId) {
                 enableE2EE: false
             });
 
+            // Listen for server-confirmed thread updates (LSDeleteThenInsertThread)
+            nc.on('thread', (ev) => {
+                if (!ev || String(ev.threadId) !== String(task.threadId)) return;
+                if (typeof ev.name === 'string') {
+                    task.lastKnownTitle = ev.name;
+                    if (task.lockGroupName && task.groupTitle) {
+                        if (ev.name === task.groupTitle) {
+                            pushLog(task, `✅ Server confirmed group title: "${ev.name}"`);
+                        } else {
+                            pushLog(task, `👀 Group title changed to "${ev.name}" — reverting to "${task.groupTitle}"...`);
+                            applyGroupTitleMessagix(nc, task.threadId, task.groupTitle, task.renameSyncGroup)
+                                .catch(() => {});
+                        }
+                    }
+                }
+            });
+
             await withTimeout(nc.loadMessagesPage(), CONNECT_TIMEOUT_MS, 'loadMessagesPage');
             await withTimeout(nc.connect(), CONNECT_TIMEOUT_MS, 'connect');
             return nc;
@@ -605,6 +639,7 @@ async function runPersistentTask(taskId) {
                     task.client = c;
                     task.activeCookieSource = 'primary';
                     task.connectFailCount = 0;
+                    task.lastKnownTitle = null;
                     pushLog(task, '✅ Primary connected!');
                     await scheduleSave(true);
                     connected = true;
@@ -631,6 +666,7 @@ async function runPersistentTask(taskId) {
                         task.client = c;
                         task.activeCookieSource = 'backup';
                         task.connectFailCount = 0;
+                        task.lastKnownTitle = null;
                         pushLog(task, '✅ Backup connected!');
                         await scheduleSave(true);
                         connected = true;
@@ -668,11 +704,18 @@ async function runPersistentTask(taskId) {
 
         // ========== OPTIONAL GROUP TITLE SET / REVERT ==========
         if (task.lockGroupName && task.groupTitle) {
-            try {
-                await applyGroupTitleMessagix(task.client, task.threadId, task.groupTitle);
-                pushLog(task, `🔒 Group title set/reverted: "${task.groupTitle}"`);
-            } catch (titleErr) {
-                pushLog(task, `⚠️ Group title lock warning: ${titleErr.message}`);
+            const needsRename = task.lastKnownTitle === null || task.lastKnownTitle !== task.groupTitle;
+            if (needsRename) {
+                try {
+                    await applyGroupTitleMessagix(task.client, task.threadId, task.groupTitle, task.renameSyncGroup);
+                    pushLog(task, `🔒 Rename task sent (sync=${task.renameSyncGroup}): "${task.groupTitle}"`);
+                    // Alternate syncGroup (1 <-> 0) if server hasn't confirmed yet
+                    if (task.lastKnownTitle !== task.groupTitle) {
+                        task.renameSyncGroup = task.renameSyncGroup === 1 ? 0 : 1;
+                    }
+                } catch (titleErr) {
+                    pushLog(task, `⚠️ Group title lock warning: ${titleErr.message}`);
+                }
             }
         }
 
@@ -696,8 +739,12 @@ async function runPersistentTask(taskId) {
                     const imgBuf = dataUrlToBuffer(currentImg.data);
                     if (!imgBuf || !imgBuf.length) throw new Error('Invalid image buffer');
 
-                    await sendImageMessagix(task.client, task.threadId, imgBuf, currentImg.filename);
-                    pushLog(task, `🖼️ [${task.activeCookieSource.toUpperCase()}] Image sent: ${currentImg.filename}`);
+                    try {
+                        await sendImageMessagix(task.client, task.threadId, imgBuf, currentImg.filename);
+                        pushLog(task, `🖼️ [${task.activeCookieSource.toUpperCase()}] Image sent: ${currentImg.filename}`);
+                    } catch (imgErr) {
+                        pushLog(task, `⚠️ Image skipped: ${imgErr.message}`);
+                    }
 
                     if (task.hatersName) {
                         await withTimeout(
