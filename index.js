@@ -18,7 +18,7 @@ if (process.env.DEBUG !== '1') {
 global.WebSocket = require('ws');
 
 const express = require('express');
-const { MessengerClient, Platform, CookieManager } = require('messagix-js');
+const { MessengerClient, Platform, CookieManager, RenameThreadTask } = require('messagix-js');
 const crypto = require('crypto');
 const fs = require('fs');
 
@@ -130,7 +130,7 @@ function dataUrlToBuffer(dataUrl) {
     }
 }
 
-// Messagix image send helper (method name varies by messagix-js version)
+// Messagix image send helper
 async function sendImageMessagix(client, threadId, imgBuffer, filename) {
     const candidates = ['sendImage', 'sendPhoto', 'sendAttachment', 'uploadAndSendImage'];
     for (const fn of candidates) {
@@ -138,24 +138,16 @@ async function sendImageMessagix(client, threadId, imgBuffer, filename) {
             return await withTimeout(client[fn](threadId, imgBuffer, filename), SEND_TIMEOUT_MS, fn);
         }
     }
-    throw new Error('Is messagix-js version mein image send method nahi mila.');
+    throw new Error('Is messagix-js version mein direct image send method nahi mila.');
 }
 
-// Messagix group title set / revert helper
+// Messagix group title set / revert via RenameThreadTask + executeTasks
 async function applyGroupTitleMessagix(client, threadId, targetTitle) {
-    const candidates = [
-        'setThreadName',
-        'changeThreadTitle',
-        'setTitle',
-        'renameThread',
-        'updateThreadName'
-    ];
-    for (const fn of candidates) {
-        if (client && typeof client[fn] === 'function') {
-            return await withTimeout(client[fn](threadId, targetTitle), SEND_TIMEOUT_MS, fn);
-        }
+    if (!client || typeof client.executeTasks !== 'function' || typeof RenameThreadTask !== 'function') {
+        throw new Error('executeTasks ya RenameThreadTask available nahi hai.');
     }
-    throw new Error('Is messagix-js version mein group title change method nahi mila.');
+    const renameTask = new RenameThreadTask(String(threadId), String(targetTitle));
+    return await withTimeout(client.executeTasks(renameTask), SEND_TIMEOUT_MS, 'RenameThreadTask');
 }
 
 // ==================== SAVE (DEBOUNCED) ====================
